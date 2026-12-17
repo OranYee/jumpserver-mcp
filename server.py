@@ -152,12 +152,18 @@ def jms_get_asset_accounts(asset: str) -> str:
         for p in (detail.get("permed_protocols") or detail.get("protocols") or [])
         if isinstance(p, dict)
     ]
+    configured_default: str | None = None
+    try:
+        configured_default = jms.resolve_account(detail, "")
+    except Exception:
+        configured_default = None
     return json.dumps(
         {
             "id": detail.get("id"),
             "name": detail.get("name"),
             "address": detail.get("address"),
             "platform": jms.get_platform_name(detail),
+            "resolved_default_account": configured_default,
             "permed_accounts": accounts,
             "permed_protocols": protocols,
         },
@@ -184,7 +190,9 @@ def jms_exec_command(
     Args:
         asset: Asset UUID, exact name, or exact IP address (query jms_list_assets first).
         command: Command to run (use POSIX shell for Linux; PowerShell/CMD for Windows).
-        account: Optional system account username/alias. Auto-selected if only one is permitted.
+        account: Optional system account username/alias. When omitted, resolves in order:
+            JMS_ASSET_ACCOUNTS (per-asset env) -> JMS_DEFAULT_ACCOUNT (global env preference list)
+            -> sole non-@INPUT permitted account.
         protocol: Optional protocol ('ssh' or 'winrm'). Auto-detected ('ssh' preferred, else 'winrm').
         timeout: Command timeout in seconds (default 60, max 600).
         use_pty: Request a pseudo-TTY for ssh exec (default False; ignored for winrm which uses PTY).

@@ -234,14 +234,30 @@ class KoKoSSHPool:
         chan = client.invoke_shell(term="xterm", width=240, height=40)
         chan.settimeout(1.0)
         try:
-            # Drain initial KoKo/PowerShell login banner briefly until quiet.
-            banner_deadline = time.time() + min(8.0, float(timeout))
+            # Drain initial KoKo/PowerShell login banner briefly until quiet or error.
+            banner_chunks: list[bytes] = []
+            banner_deadline = time.time() + min(15.0, float(timeout))
             last_data = time.time()
             while time.time() < banner_deadline:
                 if chan.recv_ready():
-                    chan.recv(65536)
+                    chunk = chan.recv(65536)
+                    if not chunk:
+                        break
+                    banner_chunks.append(chunk)
                     last_data = time.time()
-                elif time.time() - last_data >= 0.6:
+                    banner_text = strip_ansi(decode_output(b"".join(banner_chunks)))
+                    if "Connection failed:" in banner_text:
+                        idx = banner_text.find("Connection failed:")
+                        return 1, "", banner_text[idx:].strip()
+                    if re.search(r"(^|\n)PS [^\n>]*>\s*$", banner_text):
+                        break
+                elif chan.exit_status_ready():
+                    banner_text = strip_ansi(decode_output(b"".join(banner_chunks)))
+                    if "Connection failed:" in banner_text:
+                        idx = banner_text.find("Connection failed:")
+                        return 1, "", banner_text[idx:].strip()
+                    return 1, banner_text.strip(), "KoKo closed the WinRM session before shell became ready."
+                elif banner_chunks and (time.time() - last_data >= 0.8):
                     break
                 else:
                     time.sleep(0.1)
@@ -270,6 +286,9 @@ class KoKoSSHPool:
                         break
                     chunks.append(data)
                     decoded = strip_ansi(decode_output(b"".join(chunks)))
+                    if "Connection failed:" in decoded:
+                        idx = decoded.find("Connection failed:")
+                        return 1, "", decoded[idx:].strip()
                     match = end_re.search(decoded)
                     if match:
                         exit_code = int(match.group(1))

@@ -5,9 +5,10 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from email.utils import formatdate
 from typing import Any
 from urllib.parse import urlencode, urlparse
@@ -24,6 +25,49 @@ class JumpServerAPIError(RuntimeError):
     """Raised when a JumpServer REST API request fails."""
 
 
+def parse_asset_accounts_env(raw: str) -> dict[str, str]:
+    """Parse JMS_ASSET_ACCOUNTS from JSON object or 'asset=account;asset2=account2'."""
+    text = raw.strip()
+    if not text:
+        return {}
+
+    if text.startswith("{"):
+        try:
+            loaded = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"Invalid JSON in JMS_ASSET_ACCOUNTS: {exc}"
+            ) from exc
+        if not isinstance(loaded, dict):
+            raise ValueError("JMS_ASSET_ACCOUNTS JSON must be an object mapping asset -> account.")
+        return {
+            str(k).strip().lower(): str(v).strip()
+            for k, v in loaded.items()
+            if str(k).strip() and str(v).strip()
+        }
+
+    mapping: dict[str, str] = {}
+    for entry in re.split(r"[;,]+", text):
+        item = entry.strip()
+        if not item:
+            continue
+        if "=" not in item:
+            raise ValueError(
+                f"Invalid entry '{item}' in JMS_ASSET_ACCOUNTS; expected 'asset=account'."
+            )
+        asset_key, account_val = item.split("=", 1)
+        asset_key = asset_key.strip().lower()
+        account_val = account_val.strip()
+        if asset_key and account_val:
+            mapping[asset_key] = account_val
+    return mapping
+
+
+def parse_default_accounts_env(raw: str) -> list[str]:
+    """Parse JMS_DEFAULT_ACCOUNT (single name or comma/semicolon-separated preference list)."""
+    return [item.strip() for item in re.split(r"[;,]+", raw.strip()) if item.strip()]
+
+
 @dataclass
 class JumpServerConfig:
     url: str
@@ -35,6 +79,8 @@ class JumpServerConfig:
     koko_port: int = 2222
     verify_ssl: bool = True
     block_dangerous_commands: bool = True
+    default_accounts: list[str] = field(default_factory=list)
+    asset_accounts: dict[str, str] = field(default_factory=dict)
 
     @classmethod
     def from_env(cls) -> JumpServerConfig:
@@ -66,6 +112,13 @@ class JumpServerConfig:
             "JMS_BLOCK_DANGEROUS_COMMANDS", "true"
         ).strip().lower() not in ("0", "false", "no")
 
+        default_accounts = parse_default_accounts_env(
+            os.getenv("JMS_DEFAULT_ACCOUNT", "")
+        )
+        asset_accounts = parse_asset_accounts_env(
+            os.getenv("JMS_ASSET_ACCOUNTS", "")
+        )
+
         return cls(
             url=url,
             access_key_id=ak_id,
@@ -76,6 +129,8 @@ class JumpServerConfig:
             koko_port=koko_port,
             verify_ssl=verify_ssl,
             block_dangerous_commands=block_dangerous,
+            default_accounts=default_accounts,
+            asset_accounts=asset_accounts,
         )
 
 
@@ -290,52 +345,106 @@ class JumpServerClient:
         )
 
     @staticmethod
-    def resolve_account(asset_detail: dict[str, Any], requested_account: str = "") -> str:
-        """Pick an authorized account alias/username from asset's permed_accounts."""
+    def _match_permitted_account(
+        accounts: list[dict[str, Any]], candidate: str
+    ) -> str | None:
+        target = candidate.strip().lower()
+        if not target:
+            return None
+        for acc in accounts:
+            fields = [
+                str(acc.get("alias", "")).lower(),
+                str(acc.get("username", "")).lower(),
+                str(acc.get("name", "")).lower(),
+                str(acc.get("id", "")).lower(),
+            ]
+            if target in fields:
+                return str(acc.get("alias") or acc.get("username") or acc.get("name"))
+        return None
+
+    def _lookup_configured_asset_account(
+        self, asset_detail: dict[str, Any]
+    ) -> str | None:
+        if not self.config.asset_accounts:
+            return None
+        for key in (
+            str(asset_detail.get("id", "")).strip().lower(),
+            str(asset_detail.get("name", "")).strip().lower(),
+            str(asset_detail.get("address", "")).strip().lower(),
+        ):
+            if key and key in self.config.asset_accounts:
+                return self.config.asset_accounts[key]
+        return None
+
+    def resolve_account(
+        self, asset_detail: dict[str, Any], requested_account: str = ""
+    ) -> str:
+        """Pick an authorized account alias/username from asset's permed_accounts.
+
+        Precedence:
+        1. Explicit ``requested_account`` tool/CLI argument.
+        2. Per-asset mapping in ``JMS_ASSET_ACCOUNTS`` (matches asset id/name/address).
+        3. First matching entry in ``JMS_DEFAULT_ACCOUNT`` preference list.
+        4. Sole non-@INPUT permitted account if unambiguous.
+        """
         accounts: list[dict[str, Any]] = asset_detail.get("permed_accounts") or []
+        asset_name = asset_detail.get("name") or asset_detail.get("id")
+
+        def _format_available(items: list[dict[str, Any]]) -> str:
+            return ", ".join(
+                f"{a.get('name')} (username={a.get('username')}, alias={a.get('alias')})"
+                for a in items
+            )
+
         if not accounts:
             if requested_account:
                 return requested_account
-            raise JumpServerAPIError(
-                f"Asset '{asset_detail.get('name')}' has no permitted accounts."
-            )
+            configured = self._lookup_configured_asset_account(asset_detail)
+            if configured:
+                return configured
+            if self.config.default_accounts:
+                return self.config.default_accounts[0]
+            raise JumpServerAPIError(f"Asset '{asset_name}' has no permitted accounts.")
 
+        # 1. Explicit tool parameter
         if requested_account:
-            target = requested_account.strip().lower()
-            for acc in accounts:
-                candidates = [
-                    str(acc.get("alias", "")).lower(),
-                    str(acc.get("username", "")).lower(),
-                    str(acc.get("name", "")).lower(),
-                    str(acc.get("id", "")).lower(),
-                ]
-                if target in candidates:
-                    return str(
-                        acc.get("alias") or acc.get("username") or acc.get("name")
-                    )
-            available = ", ".join(
-                f"{a.get('name')} (username={a.get('username')}, alias={a.get('alias')})"
-                for a in accounts
-            )
+            matched = self._match_permitted_account(accounts, requested_account)
+            if matched is not None:
+                return matched
             raise JumpServerAPIError(
                 f"Account '{requested_account}' is not permitted on asset "
-                f"'{asset_detail.get('name')}'. Permitted accounts: {available}"
+                f"'{asset_name}'. Permitted accounts: {_format_available(accounts)}"
             )
 
-        # Auto-select when unambiguous (prefer accounts that don't require manual password input).
+        # 2. Per-asset override from JMS_ASSET_ACCOUNTS
+        configured_asset_acc = self._lookup_configured_asset_account(asset_detail)
+        if configured_asset_acc:
+            matched = self._match_permitted_account(accounts, configured_asset_acc)
+            if matched is not None:
+                return matched
+            raise JumpServerAPIError(
+                f"Configured JMS_ASSET_ACCOUNTS account '{configured_asset_acc}' "
+                f"is not permitted on asset '{asset_name}'. "
+                f"Permitted accounts: {_format_available(accounts)}"
+            )
+
+        # 3. Global preference list from JMS_DEFAULT_ACCOUNT
+        for preferred in self.config.default_accounts:
+            matched = self._match_permitted_account(accounts, preferred)
+            if matched is not None:
+                return matched
+
+        # 4. Auto-select when unambiguous (prefer accounts that don't require manual input)
         non_input = [a for a in accounts if a.get("alias") != "@INPUT"]
         usable = non_input or accounts
         if len(usable) == 1:
             acc = usable[0]
             return str(acc.get("alias") or acc.get("username") or acc.get("name"))
 
-        available = ", ".join(
-            f"{a.get('name')} (alias={a.get('alias')}, username={a.get('username')})"
-            for a in usable
-        )
         raise JumpServerAPIError(
-            f"Asset '{asset_detail.get('name')}' has multiple permitted accounts; "
-            f"please specify 'account': {available}"
+            f"Asset '{asset_name}' has multiple permitted accounts; "
+            "specify 'account' or set JMS_ASSET_ACCOUNTS / JMS_DEFAULT_ACCOUNT: "
+            f"{_format_available(usable)}"
         )
 
     def create_connection_token(

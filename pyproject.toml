@@ -1,6 +1,6 @@
 [project]
 name = "jumpserver-mcp"
-version = "0.2.0"
+version = "0.3.0"
 description = "Lightweight MCP Server for JumpServer v5 (real-time asset discovery + Connection Token SSH/WinRM/SFTP via KoKo)"
 requires-python = ">=3.10"
 dependencies = [

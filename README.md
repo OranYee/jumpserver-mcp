@@ -92,6 +92,10 @@ cp .env.example .env
 | `JMS_KOKO_PORT` | 否 | `2222` | KoKo SSH 端口 |
 | `JMS_VERIFY_SSL` | 否 | `true` | 内网自签名证书设为 `false` |
 | `JMS_BLOCK_DANGEROUS_COMMANDS` | 否 | `true` | 是否开启本地高危破坏性命令拦截 |
+| `JMS_DEFAULT_ACCOUNT` | 否 | - | 全局默认登录账号（支持逗号/分号分隔优先级列表，如 `ops,root`） |
+| `JMS_ASSET_ACCOUNTS` | 否 | - | 按资产指定登录账号（支持 `主机名=账号;IP=账号` 或 JSON 对象 `{"HOST":"USER"}`） |
+
+> **账号解析优先级**：工具显式传入 `account` > `JMS_ASSET_ACCOUNTS`（按资产 ID/主机名/IP 精确指定） > `JMS_DEFAULT_ACCOUNT`（全局候选优先级列表） > 唯一非 `@INPUT` 托管账号。可在 `.env` 或 MCP 客户端配置的 `env` 字段中设置（MCP `env` 优先级高于 `.env`）。
 
 ### 3. 运行自检
 
